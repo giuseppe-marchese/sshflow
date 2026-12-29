@@ -69,6 +69,8 @@ cargo build --release --workspace
 
 ```bash
 sshflow ssh user@host              # connect; auto-starts the daemon on first use
+sshflow scp file user@host:/path   # copy over the same multiplexed connection
+sshflow sftp user@host             # interactive SFTP over the managed connection
 sshflow status                     # daemon uptime, active connections, plugins
 sshflow stats                      # connections today, reuse rate, time saved
 sshflow connections                # list currently managed (multiplexed) connections
@@ -77,8 +79,18 @@ sshflow logs --lines 100           # tail the daemon's log
 sshflow config show|path|edit      # inspect or edit ~/.sshflow/config.yaml
 ```
 
-`sshflow` is zero-configuration: the first time you run `sshflow ssh`, it
-writes a default `~/.sshflow/config.yaml`, starts the daemon in the
+`sshflow scp` and `sshflow sftp` accept the same options and operands as
+their OpenSSH counterparts; they find the remote host in the operands,
+ensure a managed connection exists, and run
+`scp|sftp -o ControlPath=<managed socket> ...` so the transfer reuses the
+master instead of paying for a fresh handshake. Invocations with multiple
+distinct remote hosts (possible with `scp`), or with connection-affecting
+options such as `-i`, `-J`, `-F`, or `-o` (which the daemon's master does
+not reproduce), fall back to running the tool directly without
+multiplexing.
+
+`sshflow` is zero-configuration: the first time you run `sshflow ssh`,
+it writes a default `~/.sshflow/config.yaml`, starts the daemon in the
 background, and connects. No server-side changes are required — SSHFlow is
 a pure client-side layer and works with any OpenSSH server you can already
 reach with plain `ssh`.

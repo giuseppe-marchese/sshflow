@@ -102,6 +102,22 @@ pub fn ssh_program() -> String {
     }
 }
 
+pub fn scp_program() -> String {
+    if cfg!(windows) {
+        "scp.exe".to_string()
+    } else {
+        "scp".to_string()
+    }
+}
+
+pub fn sftp_program() -> String {
+    if cfg!(windows) {
+        "sftp.exe".to_string()
+    } else {
+        "sftp".to_string()
+    }
+}
+
 /// Is the master at `socket_path` alive and answering `-O check`?
 pub fn is_master_alive(socket_path: &Path, target: &HostTarget) -> bool {
     if !socket_path.exists() {
@@ -311,9 +327,113 @@ pub fn exec_client(socket_path: &Path, target: &HostTarget, extra_args: &[String
     Ok(status.code().unwrap_or(1))
 }
 
+/// Point a transfer client (`scp` / `sftp`) at an existing control master
+/// via `-o ControlPath=...`. `ControlMaster=no` (OpenSSH's default) means
+/// "reuse a live master if one exists, never create one here"; setting it
+/// explicitly also overrides any `ControlMaster yes/auto` the user may
+/// have in their `~/.ssh/config`, so the client cannot create an
+/// untracked master socket.
+fn transfer_command(program: String, control_socket: Option<&Path>, args: &[String]) -> Command {
+    let mut cmd = Command::new(program);
+    if let Some(socket) = control_socket {
+        let mut control_path = std::ffi::OsString::from("ControlPath=");
+        control_path.push(socket.as_os_str());
+        cmd.arg("-o").arg("ControlMaster=no");
+        cmd.arg("-o").arg(control_path);
+    }
+    cmd.args(args);
+    cmd
+}
+
+fn scp_command(control_socket: Option<&Path>, args: &[String]) -> Command {
+    transfer_command(scp_program(), control_socket, args)
+}
+
+fn sftp_command(control_socket: Option<&Path>, args: &[String]) -> Command {
+    transfer_command(sftp_program(), control_socket, args)
+}
+
+/// Replace the current process with `scp` (Unix), just like
+/// `exec_client` does for `ssh`, so progress output, signals and exit
+/// status behave exactly like running `scp` directly.
+#[cfg(unix)]
+pub fn exec_scp(control_socket: Option<&Path>, args: &[String]) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+    scp_command(control_socket, args).exec()
+}
+
+#[cfg(windows)]
+pub fn exec_scp(control_socket: Option<&Path>, args: &[String]) -> Result<i32> {
+    let status = scp_command(control_socket, args).status()?;
+    Ok(status.code().unwrap_or(1))
+}
+
+/// Same as `exec_scp`, for the interactive `sftp` client.
+#[cfg(unix)]
+pub fn exec_sftp(control_socket: Option<&Path>, args: &[String]) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+    sftp_command(control_socket, args).exec()
+}
+
+#[cfg(windows)]
+pub fn exec_sftp(control_socket: Option<&Path>, args: &[String]) -> Result<i32> {
+    let status = sftp_command(control_socket, args).status()?;
+    Ok(status.code().unwrap_or(1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scp_command_points_at_managed_socket() {
+        let args = vec!["-r".to_string(), "file".to_string(), "host:dir".to_string()];
+        let cmd = scp_command(Some(Path::new("/tmp/sshflow/test.sock")), &args);
+        let rendered: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+        assert_eq!(
+            rendered,
+            vec![
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ControlPath=/tmp/sshflow/test.sock",
+                "-r",
+                "file",
+                "host:dir",
+            ]
+        );
+    }
+
+    #[test]
+    fn scp_command_without_socket_is_plain_scp() {
+        let args = vec!["file".to_string(), "host:dir".to_string()];
+        let cmd = scp_command(None, &args);
+        let rendered: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+        assert_eq!(rendered, vec!["file", "host:dir"]);
+    }
+
+    #[test]
+    fn sftp_command_points_at_managed_socket() {
+        let args = vec![
+            "-b".to_string(),
+            "batch.txt".to_string(),
+            "host".to_string(),
+        ];
+        let cmd = sftp_command(Some(Path::new("/tmp/sshflow/sftp.sock")), &args);
+        let rendered: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+        assert_eq!(
+            rendered,
+            vec![
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ControlPath=/tmp/sshflow/sftp.sock",
+                "-b",
+                "batch.txt",
+                "host",
+            ]
+        );
+    }
 
     #[test]
     fn detects_interactive_auth_needed() {
