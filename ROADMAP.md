@@ -4,7 +4,7 @@
 
 - Connection Manager: create / reuse / health-check / auto-reconnect /
   LRU-evict lifecycle for OpenSSH `ControlMaster` connections
-- `sshflow ssh|status|stats|doctor|connections|logs|config|version|update`
+- `sshflow ssh|scp|sftp|status|stats|doctor|connections|logs|config|version|update`
 - Daemon auto-start, zero-config `~/.sshflow/config.yaml`
 - Local, file-persisted metrics engine (no telemetry)
 - Event-driven external-hook plugin system

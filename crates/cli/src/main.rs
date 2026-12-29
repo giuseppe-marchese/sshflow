@@ -1,5 +1,6 @@
 mod commands;
 mod ipc_client;
+mod transfer_args;
 
 use clap::{Parser, Subcommand};
 
@@ -22,6 +23,18 @@ enum Commands {
         target: String,
         /// Extra arguments passed straight through to `ssh` (e.g. a remote command).
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Copy files with `scp`, transparently reusing a multiplexed connection.
+    Scp {
+        /// Arguments passed straight through to `scp` (options, sources, target).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        args: Vec<String>,
+    },
+    /// Open an `sftp` session, transparently reusing a multiplexed connection.
+    Sftp {
+        /// Arguments passed straight through to `sftp` (options, destination).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         args: Vec<String>,
     },
     /// Show daemon status (uptime, active connections, plugins).
@@ -64,6 +77,8 @@ fn main() {
 
     let result = match cli.command {
         Commands::Ssh { target, args } => commands::ssh(&target, args),
+        Commands::Scp { args } => commands::scp(args),
+        Commands::Sftp { args } => commands::sftp(args),
         Commands::Status => commands::status(),
         Commands::Stats => commands::stats(),
         Commands::Doctor => commands::doctor(),

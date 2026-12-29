@@ -1,6 +1,7 @@
-use crate::ipc_client;
+use crate::{ipc_client, transfer_args};
 use anyhow::{bail, Result};
 use sshflow_core::{DaemonRequest, DaemonResponse, HostTarget};
+use std::path::PathBuf;
 
 fn fmt_ago(unix_secs: u64) -> String {
     let now = sshflow_core::now_unix();
@@ -16,33 +17,44 @@ fn fmt_ago(unix_secs: u64) -> String {
     }
 }
 
-pub fn ssh(target: &str, extra_args: Vec<String>) -> Result<()> {
-    let host_target = HostTarget::parse(target)?;
+fn ensure_connection(
+    host_target: &HostTarget,
+    target_label: &str,
+    allow_interactive: bool,
+) -> Result<Option<PathBuf>> {
     let response = ipc_client::send(&DaemonRequest::EnsureConnection {
         target: host_target.clone(),
     })?;
 
-    let control_socket = match response {
+    match response {
         DaemonResponse::ConnectionReady {
             control_socket,
             reused,
             latency_ms,
         } => {
             if reused {
-                eprintln!("sshflow: reusing connection to {target} ({latency_ms} ms)");
+                eprintln!("sshflow: reusing connection to {target_label} ({latency_ms} ms)");
             } else {
                 eprintln!(
-                    "sshflow: connected to {target} ({latency_ms} ms handshake, now multiplexed)"
+                    "sshflow: connected to {target_label} ({latency_ms} ms handshake, now multiplexed)"
                 );
             }
-            control_socket
+            Ok(Some(control_socket))
         }
         DaemonResponse::NeedsInteractiveAuth { control_socket } => {
-            eprintln!("sshflow: {target} needs interactive authentication, connecting directly...");
+            if !allow_interactive {
+                eprintln!(
+                    "sshflow: {target_label} needs interactive authentication; not prompting in batch mode"
+                );
+                return Ok(None);
+            }
+            eprintln!(
+                "sshflow: {target_label} needs interactive authentication, connecting directly..."
+            );
             let config = sshflow_config::load()?;
             sshflow_ssh::start_master_interactive(
                 &control_socket,
-                &host_target,
+                host_target,
                 config
                     .persist_time_duration()
                     .unwrap_or(std::time::Duration::from_secs(600)),
@@ -53,10 +65,17 @@ pub fn ssh(target: &str, extra_args: Vec<String>) -> Result<()> {
                 control_socket: control_socket.clone(),
                 pid,
             });
-            control_socket
+            Ok(Some(control_socket))
         }
         DaemonResponse::Error(msg) => bail!("{msg}"),
         _ => bail!("unexpected daemon response"),
+    }
+}
+
+pub fn ssh(target: &str, extra_args: Vec<String>) -> Result<()> {
+    let host_target = HostTarget::parse(target)?;
+    let Some(control_socket) = ensure_connection(&host_target, target, true)? else {
+        bail!("connection to {target} could not be established");
     };
 
     #[cfg(unix)]
@@ -67,6 +86,62 @@ pub fn ssh(target: &str, extra_args: Vec<String>) -> Result<()> {
     #[cfg(windows)]
     {
         let code = sshflow_ssh::exec_client(&control_socket, &host_target, &extra_args)?;
+        std::process::exit(code);
+    }
+}
+
+fn transfer_control_socket(
+    tool: &str,
+    invocation: &transfer_args::TransferInvocation,
+) -> Result<Option<PathBuf>> {
+    let single_remote = invocation.single_remote();
+    match single_remote {
+        Some(target) if !invocation.has_custom_connection_options => {
+            ensure_connection(target, &target.display(), !invocation.noninteractive)
+        }
+        _ => {
+            if invocation.remote_targets.len() > 1 {
+                eprintln!(
+                    "sshflow: multiple remote hosts in one {tool} command; running {tool} directly without multiplexing"
+                );
+            } else if invocation.has_custom_connection_options && single_remote.is_some() {
+                eprintln!(
+                    "sshflow: {tool} connection options are not forwarded to the managed master; running {tool} directly without multiplexing"
+                );
+            }
+            Ok(None)
+        }
+    }
+}
+
+pub fn scp(args: Vec<String>) -> Result<()> {
+    let invocation = transfer_args::analyze_scp(&args)?;
+    let control_socket = transfer_control_socket("scp", &invocation)?;
+
+    #[cfg(unix)]
+    {
+        let err = sshflow_ssh::exec_scp(control_socket.as_deref(), &args);
+        bail!("failed to launch scp: {err}");
+    }
+    #[cfg(windows)]
+    {
+        let code = sshflow_ssh::exec_scp(control_socket.as_deref(), &args)?;
+        std::process::exit(code);
+    }
+}
+
+pub fn sftp(args: Vec<String>) -> Result<()> {
+    let invocation = transfer_args::analyze_sftp(&args)?;
+    let control_socket = transfer_control_socket("sftp", &invocation)?;
+
+    #[cfg(unix)]
+    {
+        let err = sshflow_ssh::exec_sftp(control_socket.as_deref(), &args);
+        bail!("failed to launch sftp: {err}");
+    }
+    #[cfg(windows)]
+    {
+        let code = sshflow_ssh::exec_sftp(control_socket.as_deref(), &args)?;
         std::process::exit(code);
     }
 }

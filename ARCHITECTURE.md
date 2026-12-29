@@ -111,6 +111,21 @@ transport lives in `crates/daemon/src/ipc.rs`).
    `ssh -S <socket> <target> [extra args...]` — a real, ordinary `ssh`
    process, just multiplexed.
 
+## The `sshflow scp` / `sshflow sftp` flows
+
+Neither `scp` nor `sftp` has an `-S <socket>` equivalent, but both forward
+`-o` options to the `ssh` process they spawn. The CLI parses the
+pass-through arguments just enough to find the remote destination(s)
+(`[user@]host[:path]` or `scp://` / `sftp://` URIs; `sftp`'s destination is
+always remote even without a `:path`) and any `-P`/port, runs the same
+`EnsureConnection` lifecycle above for the single distinct remote target,
+then (Unix) `exec()`s
+`scp|sftp -o ControlMaster=no -o ControlPath=<socket> <args...>`.
+Commands with multiple distinct remote hosts (possible for `scp`), or
+connection-affecting options (`-i`, `-J`, `-F`, `-o`, ...) that were not
+used to create the master, run plain `scp`/`sftp` so they never silently
+ride a mismatched connection.
+
 ## Windows
 
 The design is written to be cross-platform (every platform-specific path
