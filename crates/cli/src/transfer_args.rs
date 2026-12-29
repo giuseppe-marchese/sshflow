@@ -18,6 +18,9 @@ pub struct TransferInvocation {
     /// reproduce is present. In that case we run the tool directly instead
     /// of pointing it at a master created with different settings.
     pub has_custom_connection_options: bool,
+    /// True if batch mode was requested (`scp -B`, `sftp -b`), which must
+    /// not fall back to an interactive password/host-key prompt.
+    pub noninteractive: bool,
 }
 
 impl TransferInvocation {
@@ -32,10 +35,16 @@ impl TransferInvocation {
 
 /// Analyze `scp` arguments. Remote operands carry `:` (or `scp://`).
 pub fn analyze_scp(args: &[String]) -> Result<TransferInvocation> {
-    let parsed = parse_args(args, option_takes_value_scp, option_affects_scp)?;
+    let parsed = parse_args(
+        args,
+        option_takes_value_scp,
+        option_affects_scp,
+        option_noninteractive_scp,
+    )?;
     let mut invocation = TransferInvocation {
         remote_targets: Vec::new(),
         has_custom_connection_options: parsed.has_custom_connection_options,
+        noninteractive: parsed.noninteractive,
     };
 
     for operand in &parsed.operands {
@@ -48,17 +57,28 @@ pub fn analyze_scp(args: &[String]) -> Result<TransferInvocation> {
 }
 
 /// Analyze `sftp` arguments. Its single destination is always remote, so
-/// `sftp user@host` (without a `:path`) is valid too.
+/// `sftp user@host` (without a `:path`) is valid too. A second operand is
+/// an optional local download path, not another destination.
 pub fn analyze_sftp(args: &[String]) -> Result<TransferInvocation> {
-    let parsed = parse_args(args, option_takes_value_sftp, option_affects_sftp)?;
+    let parsed = parse_args(
+        args,
+        option_takes_value_sftp,
+        option_affects_sftp,
+        option_noninteractive_sftp,
+    )?;
     let mut invocation = TransferInvocation {
         remote_targets: Vec::new(),
         has_custom_connection_options: parsed.has_custom_connection_options,
+        noninteractive: parsed.noninteractive,
     };
 
-    for operand in &parsed.operands {
-        let target = parse_sftp_destination(operand, parsed.port)?;
-        push_unique(&mut invocation.remote_targets, target);
+    // `sftp destination [local-path]`; a local download operand must not
+    // be mistaken for a second remote target.
+    if let Some(destination) = parsed.operands.first() {
+        if parsed.operands.len() <= 2 {
+            let target = parse_sftp_destination(destination, parsed.port)?;
+            push_unique(&mut invocation.remote_targets, target);
+        }
     }
 
     Ok(invocation)
@@ -77,19 +97,20 @@ struct ParsedArgs {
     port: Option<u16>,
     operands: Vec<String>,
     has_custom_connection_options: bool,
+    noninteractive: bool,
 }
 
 /// Options defined by OpenSSH's `scp` that consume the following word
 /// (or the remainder of a bundled short-option word).
 fn option_takes_value_scp(c: char) -> bool {
-    matches!(c, 'c' | 'D' | 'F' | 'i' | 'J' | 'l' | 'o' | 'P' | 'S')
+    matches!(c, 'c' | 'D' | 'F' | 'i' | 'J' | 'l' | 'o' | 'P' | 'S' | 'X')
 }
 
 /// Options defined by OpenSSH's `sftp` that consume a value.
 fn option_takes_value_sftp(c: char) -> bool {
     matches!(
         c,
-        'B' | 'b' | 'c' | 'D' | 'F' | 'i' | 'J' | 'l' | 'o' | 'P' | 'R' | 'S' | 's'
+        'B' | 'b' | 'c' | 'D' | 'F' | 'i' | 'J' | 'l' | 'o' | 'P' | 'R' | 'S' | 's' | 'X'
     )
 }
 
@@ -98,7 +119,12 @@ fn option_takes_value_sftp(c: char) -> bool {
 /// options, so silently pointing the tool at it could use the wrong key,
 /// route, or ssh binary.
 fn option_affects_scp(c: char) -> bool {
-    matches!(c, '4' | '6' | 'c' | 'C' | 'D' | 'F' | 'i' | 'J' | 'o' | 'S')
+    // `-A` forwards ssh-agent; the multiplexed session would inherit the
+    // master's (default off) forwarding setting.
+    matches!(
+        c,
+        '4' | '6' | 'A' | 'c' | 'C' | 'D' | 'F' | 'i' | 'J' | 'o' | 'S'
+    )
 }
 
 fn option_affects_sftp(c: char) -> bool {
@@ -110,15 +136,25 @@ fn option_affects_sftp(c: char) -> bool {
     )
 }
 
+fn option_noninteractive_scp(c: char) -> bool {
+    c == 'B'
+}
+
+fn option_noninteractive_sftp(c: char) -> bool {
+    c == 'b'
+}
+
 fn parse_args(
     args: &[String],
     takes_value: fn(char) -> bool,
     affects_connection: fn(char) -> bool,
+    sets_noninteractive: fn(char) -> bool,
 ) -> Result<ParsedArgs> {
     let mut parsed = ParsedArgs {
         port: None,
         operands: Vec::new(),
         has_custom_connection_options: false,
+        noninteractive: false,
     };
     let mut i = 0;
     let mut end_of_options = false;
@@ -145,6 +181,9 @@ fn parse_args(
             let c = bytes[j] as char;
             if affects_connection(c) {
                 parsed.has_custom_connection_options = true;
+            }
+            if sets_noninteractive(c) {
+                parsed.noninteractive = true;
             }
             if takes_value(c) {
                 let value = if j + 1 < bytes.len() {
@@ -245,66 +284,102 @@ fn parse_transfer_uri(scheme: &str, rest: &str, default_port: Option<u16>) -> Re
     }
 
     let (user, host_port) = match authority.split_once('@') {
-        Some((u, h)) => {
-            if u.is_empty() {
+        Some((raw_user, h)) => {
+            // OpenSSH allows `user;connection-params@host` in URIs (the
+            // params are ignored) and percent-decodes the username.
+            let raw_user = raw_user.split(';').next().unwrap_or(raw_user);
+            if raw_user.is_empty() {
                 return Err(SshFlowError::InvalidTarget(
                     display,
                     "empty user before '@'",
                 ));
             }
-            (Some(u), h)
+            let user = percent_decode(raw_user).ok_or_else(invalid)?;
+            if user.is_empty() {
+                return Err(SshFlowError::InvalidTarget(
+                    display,
+                    "empty user before '@'",
+                ));
+            }
+            if user.starts_with('-') {
+                return Err(SshFlowError::InvalidTarget(
+                    display,
+                    "user must not start with '-'",
+                ));
+            }
+            (Some(user), h)
         }
         None => (None, authority),
     };
 
     let (host, uri_port) = if let Some(stripped) = host_port.strip_prefix('[') {
         match stripped.split_once(']') {
+            Some((h, tail)) if tail.is_empty() => (h, None),
             Some((h, tail)) => {
-                let port = if let Some(p) = tail.strip_prefix(':') {
-                    Some(p.parse::<u16>().map_err(|_| invalid())?)
-                } else {
-                    None
-                };
-                (h, port)
+                let p = tail.strip_prefix(':').ok_or_else(invalid)?;
+                let port = p.parse::<u16>().map_err(|_| invalid())?;
+                (h, Some(port))
             }
             None => return Err(invalid()),
         }
     } else {
         match host_port.rsplit_once(':') {
-            Some((h, p))
-                if !h.is_empty() && !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) =>
-            {
+            Some((h, p)) => {
+                if h.is_empty() || p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()) {
+                    return Err(invalid());
+                }
                 let port = p.parse::<u16>().map_err(|_| invalid())?;
                 (h, Some(port))
             }
-            _ => (host_port, None),
+            None => (host_port, None),
         }
     };
 
     if host.is_empty() {
         return Err(invalid());
     }
-
-    // Rebuild a canonical destination string for `HostTarget::parse`,
-    // which validates leading '-'/empty components and handles brackets.
-    let mut target_string = String::new();
-    if let Some(u) = user {
-        target_string.push_str(u);
-        target_string.push('@');
-    }
-    if host.contains(':') {
-        target_string.push('[');
-        target_string.push_str(host);
-        target_string.push(']');
-    } else {
-        target_string.push_str(host);
-    }
-    if let Some(port) = uri_port.or(default_port) {
-        target_string.push(':');
-        target_string.push_str(&port.to_string());
+    if host.starts_with('-') {
+        return Err(SshFlowError::InvalidTarget(
+            display,
+            "host must not start with '-'",
+        ));
     }
 
-    HostTarget::parse(&target_string)
+    Ok(HostTarget {
+        user,
+        host: host.to_string(),
+        port: uri_port.or(default_port),
+    })
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_value(bytes[i + 1])?;
+            let lo = hex_value(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -405,6 +480,54 @@ mod tests {
     }
 
     #[test]
+    fn scp_consumes_x_option_value_without_disabling_reuse() {
+        let inv = analyze_scp(&args(&["-X", "buffer=65536", "prod-01:file.txt", "."])).unwrap();
+        assert_eq!(inv.single_remote().unwrap().host, "prod-01");
+        assert!(!inv.has_custom_connection_options);
+    }
+
+    #[test]
+    fn scp_flags_agent_forwarding_as_custom() {
+        let inv = analyze_scp(&args(&["-A", "host:file", "."])).unwrap();
+        assert!(inv.has_custom_connection_options);
+        assert_eq!(inv.single_remote().unwrap().host, "host");
+    }
+
+    #[test]
+    fn scp_batch_mode_is_noninteractive() {
+        let inv = analyze_scp(&args(&["-B", "host:file", "."])).unwrap();
+        assert!(inv.noninteractive);
+        assert!(!inv.has_custom_connection_options);
+    }
+
+    #[test]
+    fn uri_username_is_percent_decoded() {
+        let inv = analyze_scp(&args(&["scp://deploy%2Duser@prod-01/file", "."])).unwrap();
+        let target = inv.single_remote().unwrap();
+        assert_eq!(target.user.as_deref(), Some("deploy-user"));
+        assert_eq!(target.host, "prod-01");
+    }
+
+    #[test]
+    fn uri_username_ignores_connection_params_and_decodes_escapes() {
+        let inv = analyze_sftp(&args(&["sftp://alice%20smith;foo=bar@prod-01"])).unwrap();
+        let target = inv.single_remote().unwrap();
+        assert_eq!(target.user.as_deref(), Some("alice smith"));
+        assert_eq!(target.host, "prod-01");
+    }
+
+    #[test]
+    fn uri_decoded_leading_dash_username_is_rejected() {
+        assert!(analyze_scp(&args(&["scp://%2Duser@prod-01/file", "."])).is_err());
+    }
+
+    #[test]
+    fn uri_with_invalid_port_or_escape_is_rejected() {
+        assert!(analyze_scp(&args(&["scp://host:notaport/file", "."])).is_err());
+        assert!(analyze_scp(&args(&["scp://user%ZZ@host/file", "."])).is_err());
+    }
+
+    #[test]
     fn sftp_parses_plain_host_destination() {
         let inv = analyze_sftp(&args(&["deploy@prod-01"])).unwrap();
         let target = inv.single_remote().unwrap();
@@ -447,6 +570,27 @@ mod tests {
     fn sftp_flags_custom_connection_options() {
         let inv = analyze_sftp(&args(&["-A", "host"])).unwrap();
         assert!(inv.has_custom_connection_options);
+        assert_eq!(inv.single_remote().unwrap().host, "host");
+    }
+
+    #[test]
+    fn sftp_ignores_local_download_operand() {
+        let inv = analyze_sftp(&args(&["host:/remote/file", "./local-file"])).unwrap();
+        assert_eq!(inv.remote_targets.len(), 1);
+        assert_eq!(inv.remote_targets[0].host, "host");
+    }
+
+    #[test]
+    fn sftp_consumes_x_option_value_without_disabling_reuse() {
+        let inv = analyze_sftp(&args(&["-X", "nrequests=8", "host"])).unwrap();
+        assert_eq!(inv.single_remote().unwrap().host, "host");
+        assert!(!inv.has_custom_connection_options);
+    }
+
+    #[test]
+    fn sftp_batch_file_is_noninteractive() {
+        let inv = analyze_sftp(&args(&["-b", "commands.txt", "host"])).unwrap();
+        assert!(inv.noninteractive);
         assert_eq!(inv.single_remote().unwrap().host, "host");
     }
 }

@@ -333,13 +333,34 @@ pub fn exec_client(socket_path: &Path, target: &HostTarget, extra_args: &[String
 /// explicitly also overrides any `ControlMaster yes/auto` the user may
 /// have in their `~/.ssh/config`, so the client cannot create an
 /// untracked master socket.
+fn control_path_option(socket: &Path) -> std::ffi::OsString {
+    let raw = socket.as_os_str();
+    let rendered = raw.to_string_lossy();
+    let needs_quoting = rendered
+        .chars()
+        .any(|c| c.is_whitespace() || c == '"' || c == '\\');
+    if !needs_quoting {
+        let mut option = std::ffi::OsString::from("ControlPath=");
+        option.push(raw);
+        return option;
+    }
+
+    let mut quoted = String::from("ControlPath=\"");
+    for ch in rendered.chars() {
+        if ch == '"' || ch == '\\' {
+            quoted.push('\\');
+        }
+        quoted.push(ch);
+    }
+    quoted.push('"');
+    std::ffi::OsString::from(quoted)
+}
+
 fn transfer_command(program: String, control_socket: Option<&Path>, args: &[String]) -> Command {
     let mut cmd = Command::new(program);
     if let Some(socket) = control_socket {
-        let mut control_path = std::ffi::OsString::from("ControlPath=");
-        control_path.push(socket.as_os_str());
         cmd.arg("-o").arg("ControlMaster=no");
-        cmd.arg("-o").arg(control_path);
+        cmd.arg("-o").arg(control_path_option(socket));
     }
     cmd.args(args);
     cmd
@@ -432,6 +453,15 @@ mod tests {
                 "batch.txt",
                 "host",
             ]
+        );
+    }
+
+    #[test]
+    fn control_path_with_spaces_is_quoted() {
+        let option = control_path_option(Path::new("/tmp/ssh flow/a b.sock"));
+        assert_eq!(
+            option.to_string_lossy(),
+            "ControlPath=\"/tmp/ssh flow/a b.sock\""
         );
     }
 

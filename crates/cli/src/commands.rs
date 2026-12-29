@@ -17,7 +17,11 @@ fn fmt_ago(unix_secs: u64) -> String {
     }
 }
 
-fn ensure_connection(host_target: &HostTarget, target_label: &str) -> Result<PathBuf> {
+fn ensure_connection(
+    host_target: &HostTarget,
+    target_label: &str,
+    allow_interactive: bool,
+) -> Result<Option<PathBuf>> {
     let response = ipc_client::send(&DaemonRequest::EnsureConnection {
         target: host_target.clone(),
     })?;
@@ -35,9 +39,15 @@ fn ensure_connection(host_target: &HostTarget, target_label: &str) -> Result<Pat
                     "sshflow: connected to {target_label} ({latency_ms} ms handshake, now multiplexed)"
                 );
             }
-            Ok(control_socket)
+            Ok(Some(control_socket))
         }
         DaemonResponse::NeedsInteractiveAuth { control_socket } => {
+            if !allow_interactive {
+                eprintln!(
+                    "sshflow: {target_label} needs interactive authentication; not prompting in batch mode"
+                );
+                return Ok(None);
+            }
             eprintln!(
                 "sshflow: {target_label} needs interactive authentication, connecting directly..."
             );
@@ -55,7 +65,7 @@ fn ensure_connection(host_target: &HostTarget, target_label: &str) -> Result<Pat
                 control_socket: control_socket.clone(),
                 pid,
             });
-            Ok(control_socket)
+            Ok(Some(control_socket))
         }
         DaemonResponse::Error(msg) => bail!("{msg}"),
         _ => bail!("unexpected daemon response"),
@@ -64,7 +74,9 @@ fn ensure_connection(host_target: &HostTarget, target_label: &str) -> Result<Pat
 
 pub fn ssh(target: &str, extra_args: Vec<String>) -> Result<()> {
     let host_target = HostTarget::parse(target)?;
-    let control_socket = ensure_connection(&host_target, target)?;
+    let Some(control_socket) = ensure_connection(&host_target, target, true)? else {
+        bail!("connection to {target} could not be established");
+    };
 
     #[cfg(unix)]
     {
@@ -85,7 +97,7 @@ fn transfer_control_socket(
     let single_remote = invocation.single_remote();
     match single_remote {
         Some(target) if !invocation.has_custom_connection_options => {
-            ensure_connection(target, &target.display()).map(Some)
+            ensure_connection(target, &target.display(), !invocation.noninteractive)
         }
         _ => {
             if invocation.remote_targets.len() > 1 {
